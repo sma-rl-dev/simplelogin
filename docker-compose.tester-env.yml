@@ -1,0 +1,81 @@
+# tester-env compose overlay for SimpleLogin.
+#
+# Builds the app from the editable checkout with upstream's own multi-stage
+# Dockerfile (node:10.17.0-alpine npm ci in static/, then ubuntu:22.04 + uv
+# sync --locked, gunicorn wsgi:app on 0.0.0.0:7777).
+#
+# IMAGE_TAG is exported by scripts/rl-env as a content-addressed tag so
+# identical (baseline, patch-set) combos share one image; manual runs get
+# tester-env-simplelogin:dev. RUN_ID scopes containers/volumes only via the
+# compose project name (see ./tester-env), never the image name.
+#
+# No subnet is pinned: the Docker default address pool is used, so nothing can
+# collide with the host LAN in 192.168.0.0/16.
+
+services:
+  db:
+    # Digest-pinned postgres 16 (alpine) - deterministic across resets.
+    image: postgres:16-alpine@sha256:16bc17c64a573ef34162af9298258d1aec548232985b33ed7b1eac33ba35c229
+    environment:
+      POSTGRES_USER: myuser
+      POSTGRES_PASSWORD: mypassword
+      POSTGRES_DB: simplelogin
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U myuser -d simplelogin"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  app:
+    image: ${IMAGE_TAG:-tester-env-simplelogin:dev}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    # Overrides the upstream Dockerfile CMD
+    #   (gunicorn wsgi:app -b 0.0.0.0:7777 -w 2 --timeout 15)
+    # which runs two SYNC workers with a 15s timeout. Browser/GUI-agent
+    # clients hold keep-alive connections and act in multi-second gaps; a sync
+    # worker stuck reading a held/slow request is SIGKILLed at 15s
+    # ("WORKER TIMEOUT" + 500 "Internal Server Error" on the pending POST).
+    # gthread workers with a generous timeout and bounded keep-alive absorb
+    # that traffic; 2 workers x 4 threads keep one stuck request from starving
+    # the app. /dev/shm avoids the heartbeat stall on slow disk tmp.
+    command: ["gunicorn", "wsgi:app", "-b", "0.0.0.0:7777", "-w", "2",
+              "-k", "gthread", "--threads", "4", "--timeout", "180",
+              "--graceful-timeout", "30", "--keep-alive", "5",
+              "--worker-tmp-dir", "/dev/shm"]
+    environment:
+      # URL is required by app/config.py; the CLI defaults it from
+      # TESTER_ENV_BROWSER_ORIGIN so the runner's browser container can reach
+      # absolute URLs (RP_ID is derived from its hostname).
+      URL: ${SL_URL:-http://localhost:8140}
+      DB_URI: postgresql://myuser:mypassword@db:5432/simplelogin
+      # Fixed secret: sessions/tokens stay valid across rebuilds over the same
+      # data volume. MAILBOX_SECRET etc. are derived from it.
+      FLASK_SECRET: simplelogin-tester-flask-secret-0123456789abcdef
+      NOT_SEND_EMAIL: "true"
+      LOCAL_FILE_UPLOAD: "1"
+      DISABLE_ALIAS_SUFFIX: "1"
+      EMAIL_DOMAIN: sl.lan
+      SUPPORT_EMAIL: support@sl.lan
+      SUPPORT_NAME: Son from SimpleLogin
+      EMAIL_SERVERS_WITH_PRIORITY: "[(10, \"sl.lan.\")]"
+      GNUPGHOME: /data/pgp
+      # hCaptcha deliberately unset; MEM_STORE_URI deliberately unset (no Redis).
+    ports:
+      - "${SL_PORT:-8140}:7777"
+    volumes:
+      - pgp:/data/pgp
+      - uploads:/code/static/upload
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  pgp:
+  uploads:

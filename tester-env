@@ -1,0 +1,502 @@
+#!/usr/bin/env bash
+# tester-env CLI for SimpleLogin (simple-login/app).
+#
+# Tested source: tag v4.83.8 (f5c0ed6ed115a498042450502d1326ba112e3a40).
+# Builds the app from the editable checkout with upstream's own multi-stage
+# Dockerfile and runs it with a digest-pinned Postgres 16 via
+# docker-compose.tester-env.yml.
+#
+# Ports/state:
+#   host port ${PORT:-8140} -> container 7777 (fixed in the Dockerfile CMD)
+#   volumes pgdata/pgp/uploads (compose project scoped, RUN_ID-suffixed via the
+#   compose project name)
+#
+# Credentials:
+#   Deterministic admin exists upstream via `flask dummy-data`
+#   (app/fake_data.py): john@wick.com / password, activated, is_admin.
+#   This CLI only runs it during deploy to prove login end-to-end; realistic
+#   seed data belongs to seed-engineer.
+#
+# DB init (part of deploy): alembic upgrade head + python init_app.py inside
+# the app container; upstream's scripts/docker-entrypoint.sh only drops
+# privileges, it does not migrate. This tag registers no flask_migrate
+# extension, so `flask db upgrade` fails - plain `alembic upgrade head` is the
+# migration path.
+#
+# GUNICORN OVERRIDE (compose `command:` in docker-compose.tester-env.yml):
+# upstream's Dockerfile CMD runs two SYNC workers with --timeout 15. Browser /
+# GUI-agent traffic holds keep-alive connections with multi-second action
+# gaps; a sync worker stuck on such a connection is SIGKILLed at 15s and the
+# pending request (e.g. POST /auth/login) turns into a 500 "WORKER TIMEOUT".
+# The compose override replaces it with:
+#   gunicorn wsgi:app -b 0.0.0.0:7777 -w 2 -k gthread --threads 4 \
+#     --timeout 180 --graceful-timeout 30 --keep-alive 5 \
+#     --worker-tmp-dir /dev/shm
+# so held/slow browser connections no longer trip the worker timeout while
+# 2x4 workers keep one stuck request from starving the app. Keep this
+# override in sync with docker-compose.tester-env.yml when copying to a fork.
+#
+# RUN_ID scopes containers/volumes only (compose project name); IMAGE_TAG scopes
+# the image (content-addressed by scripts/rl-env, never run-id based).
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.tester-env.yml"
+
+RUN_ID="${RUN_ID:-default}"
+PORT="${PORT:-8140}"
+IMAGE_NAME="${IMAGE_TAG:-tester-env-simplelogin:dev}"
+CONTAINER_PORT=7777
+
+DEMO_EMAIL="john@wick.com"
+DEMO_PASSWORD="password"
+
+# Absolute URLs (URL env in the app) must point at the origin the runner's
+# browser container can reach; fall back to localhost for manual runs.
+APP_ORIGIN="${TESTER_ENV_BROWSER_ORIGIN:-http://localhost:${PORT}}"
+
+PROJECT="tester-env-simplelogin"
+[ "${RUN_ID}" != "default" ] && PROJECT="tester-env-simplelogin-${RUN_ID}"
+
+APP_CONTAINER="${PROJECT}-app-1"
+DB_CONTAINER="${PROJECT}-db-1"
+LOCAL_URL="http://127.0.0.1:${PORT}"
+
+log() { printf '==> %s\n' "$*"; }
+die() { printf '==> ERROR: %s\n' "$*" >&2; exit 1; }
+
+need_docker() {
+  command -v docker >/dev/null 2>&1 || die "docker is required"
+  command -v curl >/dev/null 2>&1 || die "curl is required"
+  docker compose version >/dev/null 2>&1 || die "docker compose v2 is required"
+}
+
+# compose invocation with the shared project/file/port/origin environment.
+compose() {
+  IMAGE_TAG="${IMAGE_NAME}" SL_PORT="${PORT}" SL_URL="${APP_ORIGIN}" \
+    docker compose -f "${COMPOSE_FILE}" -p "${PROJECT}" "$@"
+}
+
+container_name() {
+  # compose v2 keeps container_name as <project>-<service>-1 unless pinned.
+  docker compose -f "${COMPOSE_FILE}" -p "${PROJECT}" ps -q "$1" 2>/dev/null \
+    | head -n1 | xargs -r docker inspect --format '{{.Name}}' 2>/dev/null | sed 's#^/##'
+}
+
+stack_running() {
+  [ -n "$(compose ps -q app 2>/dev/null)" ]
+}
+
+require_running() {
+  stack_running || die "app container is not running; run './tester-env deploy' first"
+}
+
+# Case-based substring test: avoids the pipefail/SIGPIPE trap.
+contains() { case "$1" in *"$2"*) return 0 ;; *) return 1 ;; esac; }
+
+http_code() {
+  curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "$@" 2>/dev/null || true
+}
+
+wait_for_http() {
+  local deadline=$((SECONDS + 180))
+  log "waiting for SimpleLogin on ${LOCAL_URL}"
+  while [ "${SECONDS}" -lt "${deadline}" ]; do
+    if [ "$(http_code "${LOCAL_URL}/auth/login")" = "200" ]; then
+      log "app answers on ${LOCAL_URL}"
+      return 0
+    fi
+    if ! stack_running; then
+      compose logs --tail 80 app || true
+      die "app container exited before answering"
+    fi
+    sleep 2
+  done
+  compose logs --tail 120 app || true
+  die "app did not answer within 180s"
+}
+
+# Runs a one-off command in a fresh app-container environment (env + network).
+run_in_app() {
+  compose run --rm --no-deps app "$@"
+}
+
+cmd_deploy() {
+  need_docker
+  log "building image ${IMAGE_NAME} from upstream Dockerfile"
+  compose build app
+
+  log "starting postgres (project ${PROJECT})"
+  compose up -d db
+
+  log "waiting for postgres health"
+  local deadline=$((SECONDS + 60))
+  until compose ps db | grep -q "healthy"; do
+    [ "${SECONDS}" -lt "${deadline}" ] || die "postgres did not become healthy"
+    sleep 2
+  done
+
+  # This tag ships alembic without the flask_migrate extension (flask db
+  # upgrade fails with KeyError: 'migrate'), so migrations run via alembic;
+  # migrations/env.py reads DB_URI from app.config, i.e. from this env.
+  log "applying database migrations (alembic upgrade head)"
+  run_in_app alembic upgrade head
+
+  log "initializing app data (python init_app.py)"
+  run_in_app python init_app.py
+
+  log "starting app on host port ${PORT} (origin ${APP_ORIGIN})"
+  compose up -d app
+
+  wait_for_http
+  log "deployment complete: ${LOCAL_URL}/ (empty database; run './tester-env seed')"
+  log "browser origin: ${APP_ORIGIN}/"
+  log "seeded credentials (after seed): ${DEMO_EMAIL} / ${DEMO_PASSWORD}"
+}
+
+# Login + seeded-state probe: assert the exact stable facts a browser agent
+# would need (mirrors tester-env-seed.json). Exits non-zero on any mismatch.
+cmd_verify() {
+  need_docker
+  require_running
+  command -v jq >/dev/null 2>&1 || die "jq is required (seed manifest facts)"
+  local manifest="${SCRIPT_DIR}/tester-env-seed.json"
+  [ -f "${manifest}" ] || die "missing seed manifest ${manifest}"
+  local jar dir code csrf
+  dir=$(mktemp -d)
+  jar="${dir}/cookies"
+
+  log "probing GET /"
+  # Anonymous users are redirected to the login page, so both a direct 200
+  # and a redirect that resolves to 200 prove the app answers.
+  code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 -L "${LOCAL_URL}/")
+  [ "${code}" = "200" ] || die "GET / (followed) did not return 200, got ${code}"
+
+  log "fetching CSRF token from /auth/login"
+  curl -sS --max-time 15 -c "${jar}" "${LOCAL_URL}/auth/login" -o "${dir}/login.html"
+  csrf=$(sed -n 's/.*name="csrf_token"[^>]*value="\([^"]*\)".*/\1/p' "${dir}/login.html" | head -n1)
+  [ -n "${csrf}" ] || die "could not extract csrf_token from the login page"
+
+  log "posting login as ${DEMO_EMAIL}"
+  code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 \
+    -b "${jar}" -c "${jar}" \
+    --data-urlencode "csrf_token=${csrf}" \
+    --data-urlencode "email=${DEMO_EMAIL}" \
+    --data-urlencode "password=${DEMO_PASSWORD}" \
+    "${LOCAL_URL}/auth/login")
+  [ "${code}" = "302" ] || die "login POST returned ${code}, expected 302 redirect"
+
+  log "loading /dashboard/ with the session cookie"
+  # No -L here: a redirect back to /auth/login would mean the session was
+  # rejected, which must fail verification rather than hide behind a 200
+  # login page.
+  code=$(curl -sS -o "${dir}/dashboard.html" -w '%{http_code}' --max-time 20 \
+    -b "${jar}" "${LOCAL_URL}/dashboard/")
+  [ "${code}" = "200" ] || die "dashboard returned ${code}, expected 200 (session rejected?)"
+  log "login works: dashboard renders for ${DEMO_EMAIL}"
+
+  # --- dashboard stats (alias/forward/reply/block counts) ---
+  local stats exp_stats
+  stats=$(sed -n 's/.*<div class="h1 m-0">\([0-9]*\)<\/div>.*/\1/p' \
+    "${dir}/dashboard.html" | head -4 | tr '\n' ' ' | sed 's/ $//')
+  exp_stats=$(jq -r '.facts.dashboard_stats | [.nb_alias, .nb_forward, .nb_reply, .nb_block] | join(" ")' "${manifest}")
+  [ "${stats}" = "${exp_stats}" ] \
+    || die "dashboard stats mismatch: got '${stats}', expected '${exp_stats}'"
+  log "dashboard stats: ${stats} (alias/forward/reply/block)"
+
+  # --- full alias set across dashboard pages (PAGE_LIMIT=20 per page) ---
+  # data-alias-email appears several times per row; sort -u deduplicates.
+  local page=0 got_new before after
+  : > "${dir}/aliases"
+  : > "${dir}/enabled"
+  : > "${dir}/disabled"
+  : > "${dir}/pinned"
+  while [ "${page}" -lt 10 ]; do
+    code=$(curl -sS -o "${dir}/page.html" -w '%{http_code}' --max-time 20 \
+      -b "${jar}" "${LOCAL_URL}/dashboard/?page=${page}")
+    [ "${code}" = "200" ] || die "alias page ${page} returned ${code}"
+    got_new=$(grep -o 'data-alias-email="[^"]*"' "${dir}/page.html" \
+      | sed -E 's/^data-alias-email="([^"]*)"$/\1/' | sort -u || true)
+    [ -n "${got_new}" ] || break
+    before=$(sort -u "${dir}/aliases" | wc -l)
+    printf '%s\n' "${got_new}" >> "${dir}/aliases"
+    sort -u "${dir}/aliases" -o "${dir}/aliases"
+    after=$(wc -l < "${dir}/aliases")
+    # enabled/disabled/pinned switches: one checkbox per alias row
+    grep -oE 'enable-disable-alias custom-switch-input" data-alias="[0-9]+" data-alias-email="[^"]*" checked' \
+      "${dir}/page.html" | sed -E 's/.*data-alias-email="([^"]*)".*/\1/' >> "${dir}/enabled" || true
+    grep -oE 'enable-disable-alias custom-switch-input" data-alias="[0-9]+" data-alias-email="[^"]*" >' \
+      "${dir}/page.html" | sed -E 's/.*data-alias-email="([^"]*)".*/\1/' >> "${dir}/disabled" || true
+    grep -oE 'pin-alias custom-switch-input" data-alias="[0-9]+" data-alias-email="[^"]*" checked' \
+      "${dir}/page.html" | sed -E 's/.*data-alias-email="([^"]*)".*/\1/' >> "${dir}/pinned" || true
+    [ "${after}" -gt "${before}" ] || break
+    page=$((page + 1))
+  done
+
+  local exp_aliases="${dir}/expected" exp_count got_count
+  jq -r '.facts.aliases[]' "${manifest}" | sort > "${exp_aliases}"
+  exp_count=$(wc -l < "${exp_aliases}")
+  got_count=$(wc -l < "${dir}/aliases")
+  [ "${got_count}" -eq "${exp_count}" ] \
+    || die "alias count mismatch: dashboard shows ${got_count}, expected ${exp_count}"
+  if ! diff -u "${exp_aliases}" "${dir}/aliases"; then
+    die "alias set differs from the seed manifest"
+  fi
+  log "alias set matches the manifest (${got_count} aliases)"
+
+  # --- enabled/disabled/pinned states ---
+  local exp_enabled exp_disabled exp_pinned
+  exp_enabled=$(jq -r '.facts.enabled_alias_count' "${manifest}")
+  exp_disabled=$(jq -r '.facts.disabled_aliases[]' "${manifest}" | sort)
+  exp_pinned=$(jq -r '.facts.pinned_aliases[]' "${manifest}" | sort)
+  got_count=$(sort -u "${dir}/enabled" | wc -l)
+  [ "${got_count}" -eq "${exp_enabled}" ] \
+    || die "enabled alias count mismatch: got ${got_count}, expected ${exp_enabled}"
+  if ! diff -u <(printf '%s\n' "${exp_disabled}") <(sort -u "${dir}/disabled"); then
+    die "disabled alias set differs from the seed manifest"
+  fi
+  if ! diff -u <(printf '%s\n' "${exp_pinned}") <(sort -u "${dir}/pinned"); then
+    die "pinned alias set differs from the seed manifest"
+  fi
+  log "alias states match: ${exp_enabled} enabled, disabled: ${exp_disabled}, pinned: ${exp_pinned}"
+
+  # --- unique searchable phrase: exactly one alias must match ---
+  local phrase exp_matches got_matches
+  phrase=$(jq -r '.facts.unique_search.query' "${manifest}")
+  exp_matches=$(jq -r '.facts.unique_search.matches[]' "${manifest}" | sort)
+  code=$(curl -sS -o "${dir}/search.html" -w '%{http_code}' --max-time 20 \
+    -b "${jar}" "${LOCAL_URL}/dashboard/?query=${phrase}")
+  [ "${code}" = "200" ] || die "search page returned ${code}"
+  got_matches=$(grep -o 'data-alias-email="[^"]*"' "${dir}/search.html" \
+    | sed -E 's/^data-alias-email="([^"]*)"$/\1/' | sort -u || true)
+  if [ "${got_matches}" != "${exp_matches}" ]; then
+    die "search '${phrase}' mismatch: got [$(echo ${got_matches})], expected [${exp_matches}]"
+  fi
+  log "search '${phrase}' matches exactly one alias: ${exp_matches}"
+
+  # --- custom domains / directories / mailboxes pages ---
+  local want
+  for entry in "custom_domain:custom_domains" "directory:directories" "mailbox:mailboxes"; do
+    local view="${entry%%:*}" key="${entry##*:}"
+    code=$(curl -sS -o "${dir}/${view}.html" -w '%{http_code}' --max-time 20 \
+      -b "${jar}" "${LOCAL_URL}/dashboard/${view}")
+    [ "${code}" = "200" ] || die "/dashboard/${view} returned ${code}"
+    while IFS= read -r want; do
+      grep -qF "${want}" "${dir}/${view}.html" \
+        || die "/dashboard/${view} does not contain '${want}'"
+    done < <(jq -r ".facts.${key}[]" "${manifest}")
+    log "/dashboard/${view} shows: $(jq -r ".facts.${key} | join(\", \")" "${manifest}")"
+  done
+
+  rm -rf "${dir}"
+  log "verify passed: login, stats, ${exp_count} aliases (names/states), search, domains, directories, mailboxes"
+}
+
+# Seed: app-native `flask dummy-data` (upstream app/fake_data.py) followed by
+# seed_polish.py, a deterministic pass that renames the one random alias and
+# the generic demo names to stable realistic values, freezes display
+# timestamps and prints a sha256 fingerprint over the stable facts.
+# Refuses a non-empty database: seed only ever runs on a fresh reset+deploy.
+cmd_seed() {
+  need_docker
+  require_running
+  local app_c
+  app_c=$(container_name app)
+  [ -n "${app_c}" ] || die "could not resolve the app container"
+
+  log "checking the database is empty (seed refuses non-empty state)"
+  if docker exec "${app_c}" python -c 'import sys
+from app.models import User
+sys.exit(0 if User.count() == 0 else 3)'; then
+    log "database is empty"
+  else
+    local rc=$?
+    if [ "${rc}" = "3" ]; then
+      die "database is not empty; run './tester-env reset && ./tester-env deploy' before seeding"
+    fi
+    die "database probe failed (exit ${rc})"
+  fi
+
+  log "running app-native seed: flask dummy-data"
+  docker exec "${app_c}" flask dummy-data \
+    || die "flask dummy-data failed"
+
+  log "applying deterministic polish pass (seed_polish.py)"
+  docker cp "${SCRIPT_DIR}/seed_polish.py" "${app_c}:/code/seed_polish.py" \
+    || die "could not copy seed_polish.py into ${app_c}"
+  local out fp
+  out=$(docker exec "${app_c}" python /code/seed_polish.py 2>&1) \
+    || die "seed_polish.py failed: ${out}"
+  printf '%s\n' "${out}" | sed 's/^/    /'
+  fp=$(printf '%s\n' "${out}" | sed -n 's/^SEED FINGERPRINT: //p')
+  [ -n "${fp}" ] || die "seed_polish.py did not print a SEED FINGERPRINT"
+  log "seed complete (fingerprint ${fp})"
+  log "stable facts contract: tester-env-seed.json (verify with './tester-env verify')"
+}
+
+cmd_reset() {
+  need_docker
+  log "resetting environment (containers + volumes removed, image kept)"
+  compose down -v --remove-orphans
+  log "reset complete"
+}
+
+cmd_stop() {
+  need_docker
+  log "stopping containers (data preserved in compose volumes)"
+  compose stop
+  log "stopped (restart with './tester-env deploy' or 'docker compose -f docker-compose.tester-env.yml -p ${PROJECT} up -d')"
+}
+
+cmd_logs() {
+  need_docker
+  local service="${1:-}"
+  local tail_lines="${TAIL:-200}"
+  local follow=""
+  local args=()
+  for arg in "$@"; do
+    case "${arg}" in
+      --follow|-f) follow="-f" ;;
+      app|db) service="${arg}" ;;
+      *[!0-9]*) : ;;
+      *) tail_lines="${arg}" ;;
+    esac
+  done
+  [ -n "${follow}" ] && args+=("${follow}")
+  args+=(--tail "${tail_lines}")
+  if [ -n "${service}" ]; then
+    compose logs "${args[@]}" "${service}"
+  else
+    compose logs "${args[@]}"
+  fi
+}
+
+cmd_status() {
+  echo "App: simplelogin (SimpleLogin v4.83.8, f5c0ed6ed115a498042450502d1326ba112e3a40)"
+  echo "Image: ${IMAGE_NAME}"
+  echo "Compose project: ${PROJECT}"
+  echo "Port: ${PORT} (container ${CONTAINER_PORT})"
+  echo "URL: ${LOCAL_URL}/"
+  echo "App origin (URL env): ${APP_ORIGIN}"
+  if stack_running; then
+    echo "Status: RUNNING"
+    echo "Health: $( [ "$(http_code "${LOCAL_URL}/auth/login")" = "200" ] && echo ok || echo "not answering")"
+    echo "Credentials: ${DEMO_EMAIL} / ${DEMO_PASSWORD} (activated admin)"
+  elif [ -n "$(compose ps -q 2>/dev/null)" ]; then
+    echo "Status: STOPPED"
+  else
+    echo "Status: NOT RUNNING"
+  fi
+}
+
+cmd_help() {
+  cat <<'EOF'
+simplelogin - Tester Environment CLI
+
+Usage: ./tester-env <command> [--run-id <id>] [--port <port>]
+
+Commands:
+  deploy    Build the image (upstream Dockerfile), start the pinned Postgres,
+            run alembic upgrade head + init_app.py, start the app and wait
+            for it to answer (empty database - no data)
+  seed      Deterministic realistic seed: refuses a non-empty database, runs
+            app-native 'flask dummy-data' then seed_polish.py (stable alias
+            names, notes, pinned alias, work mailbox, frozen timestamps) and
+            prints a SEED FINGERPRINT digest over the stable facts
+  verify    Assert the seeded state over HTTP exactly as a browser agent
+            would see it: login, dashboard stats, the full 35-alias set with
+            enabled/disabled/pinned states, the unique search phrase
+            ('pottery' -> pottery-class@ab.cd), custom domains, directories
+            and mailboxes (facts live in tester-env-seed.json)
+  reset     Stop and remove containers + volumes (keeps the image)
+  stop      Stop containers (data preserved)
+  logs      Show logs for app/db (TAIL=<n>, --follow)
+  status    Show running state, port, URL and credentials
+  help      Show this help
+
+Options:
+  --run-id <id>   Scope compose project (containers + volumes) for parallel
+                  runs. Default: default
+  --port <port>   Host port bound to container ${CONTAINER_PORT}. Default: ${PORT}
+
+Environment:
+  IMAGE_TAG              Content-addressed image tag exported by scripts/rl-env
+                         (default: tester-env-simplelogin:dev)
+  RUN_ID                 Run id; scopes the compose project, never the image
+  PORT                   Host port (same as --port)
+  TESTER_ENV_BROWSER_ORIGIN  Origin written into the app's URL env so absolute
+                         links work from the runner's browser container
+                         (default: http://localhost:<port>)
+
+Setup and caveats:
+  - DB init (alembic upgrade head + python init_app.py) runs inside the app
+    container during deploy; the upstream entrypoint does not migrate. This
+    tag registers no flask_migrate extension, so `flask db upgrade` does not
+    work - plain `alembic upgrade head` is the migration path.
+  - deploy leaves the database EMPTY; data comes from './tester-env seed'
+    (flask dummy-data + seed_polish.py; admin john@wick.com/password is
+    activated, is_admin and premium). seed refuses a non-empty database, so
+    the deterministic reset path is: ./tester-env reset && ./tester-env
+    deploy && ./tester-env seed && ./tester-env verify.
+  - Stable seeded facts (alias list, counts, search phrase, domains,
+    directories, mailboxes) are recorded in tester-env-seed.json next to
+    this script; verify asserts them, and seed_polish.py prints a sha256
+    SEED FINGERPRINT that must match across reset+seed cycles.
+  - Redis is not needed (MEM_STORE_URI unset); email is logged, not sent
+    (NOT_SEND_EMAIL=true); hCaptcha is unset; LOCAL_FILE_UPLOAD=1 stores
+    uploads in the compose-managed 'uploads' volume.
+  - reset drops pgdata/pgp/uploads volumes; the image is kept for reuse.
+EOF
+}
+
+main() {
+  local cmd="${1:-help}"
+  shift || true
+
+  local passthrough=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --run-id)
+        [ $# -ge 2 ] || die "--run-id requires a value"
+        RUN_ID="$2"
+        shift 2
+        ;;
+      --port)
+        [ $# -ge 2 ] || die "--port requires a value"
+        PORT="$2"
+        shift 2
+        ;;
+      --help|-h)
+        cmd_help
+        exit 0
+        ;;
+      *)
+        passthrough+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  PROJECT="tester-env-simplelogin"
+  [ "${RUN_ID}" != "default" ] && PROJECT="tester-env-simplelogin-${RUN_ID}"
+  APP_ORIGIN="${TESTER_ENV_BROWSER_ORIGIN:-http://localhost:${PORT}}"
+  LOCAL_URL="http://127.0.0.1:${PORT}"
+
+  case "${cmd}" in
+    deploy) cmd_deploy ;;
+    seed) cmd_seed ;;
+    verify) cmd_verify ;;
+    reset) cmd_reset ;;
+    stop|down) cmd_stop ;;
+    logs) cmd_logs ${passthrough[@]+"${passthrough[@]}"} ;;
+    status) cmd_status ;;
+    help|--help|-h) cmd_help ;;
+    *)
+      printf '==> ERROR: unknown command %s\n' "${cmd}" >&2
+      cmd_help
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"

@@ -1,0 +1,142 @@
+{
+  "schema_version": 1,
+  "app": "simplelogin",
+  "source": "SimpleLogin tag v4.83.8 (f5c0ed6ed115a498042450502d1326ba112e3a40)",
+  "seed_command": "./tester-env seed",
+  "reset_command": "./tester-env reset && ./tester-env deploy",
+  "seed_implementation": [
+    "flask dummy-data (app-native, app/fake_data.py)",
+    "seed_polish.py (deterministic rename/notes/timestamp polish, run in the app container)"
+  ],
+  "credentials": {
+    "admin": {
+      "email": "john@wick.com",
+      "password": "password",
+      "notes": "activated, is_admin, premium (Paddle subscription)"
+    },
+    "second_user": {
+      "email": "winston@continental.com",
+      "password": "password",
+      "notes": "activated, manual (premium) subscription"
+    }
+  },
+  "unique_search_phrase": "pottery",
+  "requirements": {
+    "login-works": {
+      "status": "present",
+      "evidence": "CSRF login as john@wick.com reaches /dashboard/ (asserted by tester-env verify)."
+    },
+    "populated-alias-list": {
+      "status": "present",
+      "evidence": "36 deterministic aliases for john@wick.com (35 service/lifestyle aliases plus the app-native simplelogin-newsletter@sl.lan first alias); 35 enabled, 1 disabled (gaming-forum@sl.lan); banking@ab.cd pinned."
+    },
+    "unique-searchable-alias": {
+      "status": "present",
+      "evidence": "Dashboard search 'pottery' matches exactly one alias: pottery-class@ab.cd."
+    },
+    "custom-domains": {
+      "status": "present",
+      "evidence": "Verified custom domains ab.cd and old.com on /dashboard/custom_domain."
+    },
+    "directories": {
+      "status": "present",
+      "evidence": "Directories abcd and xyzt on /dashboard/directory."
+    },
+    "multiple-mailboxes": {
+      "status": "present",
+      "evidence": "Mailboxes john@wick.com (default), pgp@example.org (verified, PGP), john.wick@continental.com (verified, work)."
+    },
+    "edge-cases": {
+      "status": "present",
+      "evidence": "Disabled alias (gaming-forum@sl.lan), bounced email on google-play@sl.lan (contact hey@google.com), HIBP breach warnings on john@example.com and wick@example.com, example@example.com breached alias."
+    },
+    "email-activity": {
+      "status": "present",
+      "evidence": "1 forwarded EmailLog (first@ab.cd <- firstcontact@sl.lan) and 1 bounced log (google-play@sl.lan) with fixed timestamps; dashboard stats 35/1/0/0."
+    },
+    "determinism": {
+      "status": "present",
+      "evidence": "seed_polish.py renames the one random alias from fake_data, fixes all names/notes and display timestamps, and prints a sha256 SEED FINGERPRINT over stable facts; identical across reset+seed cycles."
+    }
+  },
+  "facts": {
+    "dashboard_stats": {
+      "nb_alias": 36,
+      "nb_forward": 1,
+      "nb_reply": 0,
+      "nb_block": 0
+    },
+    "alias_count": 36,
+    "enabled_alias_count": 35,
+    "disabled_aliases": [
+      "gaming-forum@sl.lan"
+    ],
+    "pinned_aliases": [
+      "banking@ab.cd"
+    ],
+    "mailboxes": [
+      "john@wick.com",
+      "pgp@example.org",
+      "john.wick@continental.com"
+    ],
+    "custom_domains": [
+      "ab.cd",
+      "old.com"
+    ],
+    "directories": [
+      "abcd",
+      "xyzt"
+    ],
+    "unique_search": {
+      "query": "pottery",
+      "matches": [
+        "pottery-class@ab.cd"
+      ]
+    },
+    "aliases": [
+      "airbnb@ab.cd",
+      "amazon@ab.cd",
+      "banking@ab.cd",
+      "booking@ab.cd",
+      "car-parts@sl.lan",
+      "costco@ab.cd",
+      "dentist@ab.cd",
+      "doordash@ab.cd",
+      "ebay@ab.cd",
+      "example@example.com",
+      "first@ab.cd",
+      "gaming-forum@sl.lan",
+      "github@ab.cd",
+      "google-play@sl.lan",
+      "grubhub@ab.cd",
+      "guitar-shop@sl.lan",
+      "home-depot@ab.cd",
+      "ikea@ab.cd",
+      "instagram@ab.cd",
+      "john@example.com",
+      "linkedin@ab.cd",
+      "netflix@ab.cd",
+      "paypal@ab.cd",
+      "playstation@ab.cd",
+      "pottery-class@ab.cd",
+      "reddit@ab.cd",
+      "second@ab.cd",
+      "simplelogin-newsletter@sl.lan",
+      "spotify@ab.cd",
+      "steam@ab.cd",
+      "twitch@ab.cd",
+      "twitter@ab.cd",
+      "uber@ab.cd",
+      "walmart@ab.cd",
+      "wick@example.com",
+      "youtube@ab.cd"
+    ]
+  },
+  "notes": [
+    "User.create auto-creates a simplelogin-newsletter.<random> first alias per user; seed_polish.py renames john's to simplelogin-newsletter@sl.lan and other users' to simplelogin-newsletter.<user>@sl.lan so no random name survives.",
+    "Paddle next_bill_date is frozen to 2099-12-31: Subscription.is_active() compares it with arrow.now(), so a near-future date would eventually strip john's premium status. It stays a stable visible value.",
+    "Premium end dates (ManualSubscription/CoinbaseSubscription/PartnerSubscription) stay relative to seed time because User.is_premium() compares them with arrow.now(); they are not part of stable assertions.",
+    "All other seeded timestamps are frozen constants (see seed_polish.py).",
+    "seed refuses a non-empty database; run './tester-env reset && ./tester-env deploy' first."
+  ]
+}
