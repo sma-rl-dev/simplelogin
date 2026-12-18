@@ -15,3 +15,8 @@ venv/
 .coverage
 htmlcov
 .git/
+Dockerfile.tester-env
+docker-compose.tester-env.yml
+DEPLOY-SMA.md
+tester-env*
+.tester-env-*

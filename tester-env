@@ -1,0 +1,602 @@
+#!/usr/bin/env bash
+# tester-env CLI for SimpleLogin (simple-login/app v4.85.1).
+#
+# Services (see docker-compose.tester-env.yml):
+#   web       Gunicorn WSGI server (Flask + Jinja2 + static assets)
+#   postgres  postgres:14.5, internal only
+#   redis     redis:7.0.4, internal only
+#
+# All commands accept --run-id <id> and --port <port>.
+# RUN_ID / TESTER_ENV_RUN_ID scopes compose project/containers/volumes only.
+# IMAGE_TAG scopes the Docker image verbatim (never constructed from RUN_ID).
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.tester-env.yml"
+
+IMAGE_NAME="${IMAGE_TAG:-tester-env-simplelogin:dev}"
+RUN_ID="${RUN_ID:-${TESTER_ENV_RUN_ID:-}}"
+PORT="${PORT:-18680}"
+
+SL_ADMIN_EMAIL="${SL_ADMIN_EMAIL:-admin@sl.lan}"
+SL_ADMIN_PASSWORD="${SL_ADMIN_PASSWORD:-Password123!}"
+SL_ADMIN_NAME="${SL_ADMIN_NAME:-Admin User}"
+
+EMAIL_DOMAIN="${EMAIL_DOMAIN:-sl.lan}"
+SUPPORT_EMAIL="${SUPPORT_EMAIL:-support@${EMAIL_DOMAIN}}"
+SUPPORT_NAME="${SUPPORT_NAME:-SimpleLogin}"
+FLASK_SECRET="${FLASK_SECRET:-tester_env_simplelogin_flask_secret_0000000000000000000000000000}"
+
+TESTER_ENV_PROJECT="${TESTER_ENV_PROJECT:-tester-env}"
+TESTER_ENV_APP="${TESTER_ENV_APP:-simplelogin}"
+TESTER_ENV_SCENARIO="${TESTER_ENV_SCENARIO:-manual}"
+
+log() { printf '==> %s\n' "$*"; }
+die() { printf '==> ERROR: %s\n' "$*" >&2; exit 1; }
+
+refresh_names() {
+  local suffix=""
+  if [[ -n "${RUN_ID}" && "${RUN_ID}" != "default" ]]; then
+    suffix="-${RUN_ID}"
+  fi
+  PROJECT_NAME="tester-env-simplelogin${suffix}"
+  APP_URL="${TESTER_ENV_BROWSER_ORIGIN:-http://localhost:${PORT}}"
+  APP_URL="${APP_URL%/}"
+  LOCAL_URL="http://127.0.0.1:${PORT}"
+
+  ALLOWED_REDIRECT_DOMAINS="$(python3 - "${APP_URL}" <<'PY'
+import json, sys, urllib.parse
+hosts = ["localhost", "127.0.0.1", "host.docker.internal", "172.17.0.1", "172.16.0.1"]
+origin_host = urllib.parse.urlparse(sys.argv[1]).hostname
+if origin_host and origin_host not in hosts:
+    hosts.append(origin_host)
+print(json.dumps(hosts))
+PY
+)"
+}
+
+compose() {
+  COMPOSE_PROJECT_NAME="${PROJECT_NAME}" \
+  IMAGE_TAG="${IMAGE_NAME}" \
+  PORT="${PORT}" \
+  APP_URL="${APP_URL}" \
+  EMAIL_DOMAIN="${EMAIL_DOMAIN}" \
+  SUPPORT_EMAIL="${SUPPORT_EMAIL}" \
+  SUPPORT_NAME="${SUPPORT_NAME}" \
+  FLASK_SECRET="${FLASK_SECRET}" \
+  ALLOWED_REDIRECT_DOMAINS="${ALLOWED_REDIRECT_DOMAINS}" \
+  TESTER_ENV_PROJECT="${TESTER_ENV_PROJECT}" \
+  TESTER_ENV_APP="${TESTER_ENV_APP}" \
+  TESTER_ENV_SCENARIO="${TESTER_ENV_SCENARIO}" \
+    docker compose -p "${PROJECT_NAME}" -f "${COMPOSE_FILE}" --project-directory "${SCRIPT_DIR}" "$@"
+}
+
+need_docker() {
+  command -v docker >/dev/null 2>&1 || die "docker is required"
+}
+
+wait_for_service_health() {
+  local service="$1"
+  local timeout_secs="${2:-90}"
+  local deadline=$((SECONDS + timeout_secs))
+  log "waiting for ${service} health..."
+  while (( SECONDS < deadline )); do
+    local cid status
+    cid="$(compose ps -q "${service}" 2>/dev/null || true)"
+    if [[ -n "${cid}" ]]; then
+      status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "${cid}" 2>/dev/null || true)"
+      if [[ "${status}" == "healthy" || "${status}" == "running" ]]; then
+        if [[ "${status}" == "healthy" ]]; then
+          log "${service}: healthy"
+          return 0
+        fi
+      fi
+    fi
+    sleep 1
+  done
+  compose logs --tail 60 "${service}" 2>&1 || true
+  die "${service} did not become healthy within ${timeout_secs}s"
+}
+
+wait_for_http() {
+  local deadline=$((SECONDS + 120)) code
+  log "waiting for ${LOCAL_URL}/health"
+  while (( SECONDS < deadline )); do
+    code="$(curl -sS -o /dev/null -w '%{http_code}' "${LOCAL_URL}/health" 2>/dev/null || true)"
+    if [[ "${code}" == "200" ]]; then
+      log "web health: UP (HTTP 200)"
+      return 0
+    fi
+    sleep 1
+  done
+  compose logs --tail 80 web 2>&1 || true
+  die "web did not become healthy within 120s"
+}
+
+cmd_deploy() {
+  need_docker
+  local started
+  started="$(date +%s)"
+  log "building image ${IMAGE_NAME} from source..."
+  DOCKER_BUILDKIT=1 docker build \
+    --label "tester-env.project=${TESTER_ENV_PROJECT}" \
+    --label "tester-env.app=${TESTER_ENV_APP}" \
+    --label "tester-env.scenario=${TESTER_ENV_SCENARIO}" \
+    -f "${SCRIPT_DIR}/Dockerfile.tester-env" \
+    -t "${IMAGE_NAME}" \
+    "${SCRIPT_DIR}"
+  log "build finished in $(( $(date +%s) - started ))s"
+
+  log "starting postgres and redis for ${PROJECT_NAME}..."
+  compose up -d --remove-orphans postgres redis
+  wait_for_service_health postgres 90
+  wait_for_service_health redis 60
+
+  log "running alembic database migrations..."
+  compose run --rm --no-deps web /code/.venv/bin/alembic upgrade head
+
+  log "starting web service (port=${PORT}, URL=${APP_URL})..."
+  compose up -d --no-build --remove-orphans web
+  wait_for_http
+  cmd_seed
+
+  log "SimpleLogin is up: ${APP_URL}/ (local ${LOCAL_URL}/)"
+  log "admin login: ${SL_ADMIN_EMAIL} / ${SL_ADMIN_PASSWORD}"
+}
+
+cmd_seed() {
+  need_docker
+  log "seeding deterministic SimpleLogin product baseline..."
+  compose exec -T \
+    -e SL_ADMIN_EMAIL="${SL_ADMIN_EMAIL}" \
+    -e SL_ADMIN_PASSWORD="${SL_ADMIN_PASSWORD}" \
+    -e SL_ADMIN_NAME="${SL_ADMIN_NAME}" \
+    web /code/.venv/bin/python - < "${SCRIPT_DIR}/tester-env-seed.py" \
+    || die "seed failed"
+}
+
+cmd_verify() {
+  need_docker
+  local deployed_origin
+  deployed_origin="$(compose exec -T web printenv URL 2>/dev/null | tr -d '\r\n' || true)"
+  if [[ -n "${deployed_origin}" ]]; then
+    APP_URL="${deployed_origin}"
+  fi
+
+  log "verifying DB, Redis, and deterministic seeded models inside container..."
+  local verify_ids
+  verify_ids="$(compose exec -T \
+    -e SL_ADMIN_EMAIL="${SL_ADMIN_EMAIL}" \
+    -e EMAIL_DOMAIN="${EMAIL_DOMAIN}" \
+    web /code/.venv/bin/python - <<'PY'
+import hashlib
+import json
+import os
+import redis
+from sqlalchemy import text
+from app import config
+from app.db import Session
+from app.models import (
+    Alias,
+    ApiKey,
+    Contact,
+    CustomDomain,
+    Directory,
+    EmailLog,
+    Mailbox,
+    SLDomain,
+    User,
+)
+from server import create_light_app
+
+app = create_light_app()
+with app.app_context():
+    Session.execute(text("SELECT 1"))
+    r = redis.Redis.from_url(config.MEM_STORE_URI, socket_timeout=5)
+    if not r.ping():
+        raise SystemExit("Redis ping failed")
+
+    domain = os.environ["EMAIL_DOMAIN"]
+    if not SLDomain.get_by(domain=domain):
+        raise SystemExit(f"Missing SLDomain {domain}")
+
+    admin_email = os.environ["SL_ADMIN_EMAIL"]
+    user = User.get_by(email=admin_email)
+    if not user or not user.activated or not user.is_admin or not user.lifetime or not user.intro_shown:
+        raise SystemExit(f"Missing or invalid admin user {admin_email}")
+
+    mailboxes = Mailbox.filter_by(user_id=user.id).order_by(Mailbox.email.asc()).all()
+    expected_mailboxes = sorted([admin_email, f"work-inbox@{domain}", f"billing-inbox@{domain}"])
+    if [m.email for m in mailboxes] != expected_mailboxes or not all(m.verified for m in mailboxes):
+        raise SystemExit(f"Unexpected mailboxes: {[(m.email, m.verified) for m in mailboxes]}")
+
+    domains = CustomDomain.filter_by(user_id=user.id).order_by(CustomDomain.domain.asc()).all()
+    if [(d.domain, d.verified, d.ownership_verified, d.nb_alias()) for d in domains] != [
+        ("acme-studio.lan", True, True, 5),
+        ("staging-mail.lan", False, False, 0),
+    ]:
+        raise SystemExit(f"Unexpected custom domains: {[(d.domain, d.verified, d.ownership_verified, d.nb_alias()) for d in domains]}")
+
+    directories = Directory.filter_by(user_id=user.id).order_by(Directory.name.asc()).all()
+    if [(d.name, d.disabled, d.nb_alias()) for d in directories] != [
+        ("newsletters", False, 1),
+        ("shopping", False, 0),
+    ]:
+        raise SystemExit(f"Unexpected directories: {[(d.name, d.disabled, d.nb_alias()) for d in directories]}")
+
+    aliases = Alias.filter_by(user_id=user.id, delete_on=None).order_by(Alias.email.asc()).all()
+    expected_aliases = sorted([
+        f"simplelogin-newsletter@{domain}",
+        f"legacy-forum@{domain}",
+        "billing@acme-studio.lan",
+        "github@acme-studio.lan",
+        "design-ops@acme-studio.lan",
+        "support@acme-studio.lan",
+        "aws-alerts@acme-studio.lan",
+        f"payroll-portal@{domain}",
+        f"cloud-storage@{domain}",
+        f"newsletters/weekly-digest@{domain}",
+    ])
+    if [a.email for a in aliases] != expected_aliases:
+        raise SystemExit(f"Unexpected aliases: {[a.email for a in aliases]}")
+
+    enabled_count = sum(1 for a in aliases if a.enabled)
+    disabled_emails = [a.email for a in aliases if not a.enabled]
+    pinned_emails = sorted(a.email for a in aliases if a.pinned)
+    if enabled_count != 9 or disabled_emails != [f"legacy-forum@{domain}"] or pinned_emails != ["billing@acme-studio.lan", "github@acme-studio.lan"]:
+        raise SystemExit(f"Unexpected alias states: enabled={enabled_count}, disabled={disabled_emails}, pinned={pinned_emails}")
+
+    contacts = Contact.filter_by(user_id=user.id).order_by(Contact.website_email.asc()).all()
+    if len(contacts) != 6:
+        raise SystemExit(f"Expected 6 contacts, got {len(contacts)}")
+    blocked_contacts = [c.website_email for c in contacts if c.block_forward]
+    if blocked_contacts != ["deals@promo-blast.example"]:
+        raise SystemExit(f"Unexpected blocked contacts: {blocked_contacts}")
+
+    logs = EmailLog.filter_by(user_id=user.id).all()
+    nb_forward = sum(1 for l in logs if not l.is_reply and not l.blocked and not l.bounced)
+    nb_reply = sum(1 for l in logs if l.is_reply and not l.blocked and not l.bounced)
+    nb_block = sum(1 for l in logs if not l.is_reply and l.blocked and not l.bounced)
+    if (len(logs), nb_forward, nb_reply, nb_block) != (10, 6, 2, 2):
+        raise SystemExit(f"Unexpected email logs: total={len(logs)}, fwd={nb_forward}, reply={nb_reply}, block={nb_block}")
+
+    api_keys = ApiKey.filter_by(user_id=user.id).order_by(ApiKey.name.asc()).all()
+    if [(k.name, k.times) for k in api_keys] != [("Acme CLI Automation", 14), ("Firefox Browser Extension", 0)]:
+        raise SystemExit(f"Unexpected API keys: {[(k.name, k.times) for k in api_keys]}")
+
+    fingerprint_payload = {
+        "aliases": [
+            (a.email, a.enabled, a.pinned, a.note, a.name, a.mailbox.email, a.created_at.isoformat())
+            for a in aliases
+        ],
+        "mailboxes": [(m.email, m.verified, m.created_at.isoformat()) for m in mailboxes],
+        "domains": [(d.domain, d.verified, d.ownership_verified, d.created_at.isoformat()) for d in domains],
+        "directories": [(d.name, d.disabled, d.created_at.isoformat()) for d in directories],
+        "contacts": [(c.alias.email, c.website_email, c.block_forward, c.created_at.isoformat()) for c in contacts],
+        "logs": sorted((l.alias.email, l.contact.website_email, l.is_reply, l.blocked, l.created_at.isoformat()) for l in logs),
+        "api_keys": [(k.name, k.code, k.times, k.created_at.isoformat()) for k in api_keys],
+    }
+    fp = hashlib.sha256(json.dumps(fingerprint_payload, sort_keys=True).encode("utf-8")).hexdigest()
+    billing_alias = Alias.get_by(email="billing@acme-studio.lan")
+    news_alias = Alias.get_by(email=f"newsletters/weekly-digest@{domain}")
+    work_mb = Mailbox.get_by(user_id=user.id, email=f"work-inbox@{domain}")
+    news_dir = Directory.get_by(user_id=user.id, name="newsletters")
+    print(f"DB+Redis OK: domain={domain}, user={user.email}, mailboxes={len(mailboxes)}, aliases={len(aliases)}, contacts={len(contacts)}, logs={len(logs)}, api_keys={len(api_keys)}")
+    print(f"VERIFY FINGERPRINT: {fp}")
+    print(f"IDS:{billing_alias.id}:{news_alias.id}:{work_mb.id}:{news_dir.id}")
+PY
+  )" || die "DB/Redis verification failed"
+  printf '%s\n' "${verify_ids}"
+  local ids_line billing_alias_id news_alias_id work_mb_id news_dir_id
+  ids_line="$(printf '%s\n' "${verify_ids}" | grep '^IDS:' | tail -n1)"
+  billing_alias_id="$(printf '%s' "${ids_line}" | cut -d: -f2)"
+  news_alias_id="$(printf '%s' "${ids_line}" | cut -d: -f3)"
+  work_mb_id="$(printf '%s' "${ids_line}" | cut -d: -f4)"
+  news_dir_id="$(printf '%s' "${ids_line}" | cut -d: -f5)"
+  [[ -n "${billing_alias_id}" && -n "${news_alias_id}" && -n "${work_mb_id}" && -n "${news_dir_id}" ]] || die "Failed to resolve IDs for HTTP verification"
+
+  log "verifying HTTP readiness, CSRF form login, and seeded dashboard views against ${LOCAL_URL}..."
+  python3 - "${PORT}" "${APP_URL}" "${SL_ADMIN_EMAIL}" "${SL_ADMIN_PASSWORD}" "${EMAIL_DOMAIN}" "${billing_alias_id}" "${news_alias_id}" "${work_mb_id}" "${news_dir_id}" <<'PY'
+import http.client
+import http.cookies
+import re
+import sys
+import urllib.parse
+
+port, app_url, email, password, email_domain, billing_alias_id, news_alias_id, work_mb_id, news_dir_id = sys.argv[1:10]
+port_int = int(port)
+
+def request(host_header, method, path, body=None, cookies=None, extra_headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port_int, timeout=20)
+    headers = {"Host": host_header}
+    if cookies:
+        headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
+    if extra_headers:
+        headers.update(extra_headers)
+    conn.request(method, path, body=body, headers=headers)
+    resp = conn.getresponse()
+    raw = resp.read().decode("utf-8", errors="replace")
+    resp_headers = resp.getheaders()
+    conn.close()
+    new_cookies = dict(cookies or {})
+    for k, v in resp_headers:
+        if k.lower() == "set-cookie":
+            jar = http.cookies.SimpleCookie()
+            jar.load(v)
+            for ck, morsel in jar.items():
+                if morsel.value == "" or morsel.get("max-age") == "0":
+                    new_cookies.pop(ck, None)
+                else:
+                    new_cookies[ck] = morsel.value
+                if morsel.get("secure"):
+                    raise SystemExit(f"Unexpected Secure attribute on cookie {ck} for HTTP origin {host_header}")
+    return resp.status, dict((k.lower(), v) for k, v in resp_headers), raw, new_cookies
+
+def assert_contains(body, needles, context):
+    for needle in needles:
+        if needle not in body:
+            raise SystemExit(f"{context} missing expected text: {needle!r}")
+
+def assert_not_contains(body, needles, context):
+    for needle in needles:
+        if needle in body:
+            raise SystemExit(f"{context} unexpectedly contained: {needle!r}")
+
+status, _, health, _ = request(f"localhost:{port}", "GET", "/health")
+if status != 200 or health.strip() != "success":
+    raise SystemExit(f"Unexpected /health response: {status} {health!r}")
+
+def verify_login_for_host(host_header):
+    status, headers, login_html, cookies = request(host_header, "GET", "/auth/login")
+    if status != 200:
+        raise SystemExit(f"GET /auth/login (Host={host_header}) returned {status}")
+    m = re.search(r'name="csrf_token"[^>]*value="([^"]+)"', login_html)
+    if not m:
+        m = re.search(r'value="([^"]+)"[^>]*name="csrf_token"', login_html)
+    if not m:
+        raise SystemExit(f"Could not find csrf_token in /auth/login for Host={host_header}")
+    csrf_token = m.group(1)
+
+    payload = urllib.parse.urlencode({
+        "csrf_token": csrf_token,
+        "email": email,
+        "password": password,
+    }).encode("utf-8")
+    status, headers, _, cookies = request(
+        host_header,
+        "POST",
+        "/auth/login",
+        body=payload,
+        cookies=cookies,
+        extra_headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Origin": f"http://{host_header}",
+            "Referer": f"http://{host_header}/auth/login",
+        },
+    )
+    location = headers.get("location", "")
+    parsed_loc = urllib.parse.urlparse(location)
+    if status not in (301, 302, 303) or parsed_loc.scheme != "http" or parsed_loc.netloc != host_header or not parsed_loc.path.startswith("/dashboard"):
+        raise SystemExit(f"Login POST (Host={host_header}) returned {status}, Location={location!r}")
+
+    dash_path = parsed_loc.path + (f"?{parsed_loc.query}" if parsed_loc.query else "")
+    status, _, body, cookies = request(host_header, "GET", dash_path, cookies=cookies)
+    if status != 200:
+        raise SystemExit(f"GET {dash_path} (Host={host_header}) returned {status}")
+    assert_contains(
+        body,
+        [
+            "billing@acme-studio.lan",
+            "github@acme-studio.lan",
+            f"newsletters/weekly-digest@{email_domain}",
+            f"legacy-forum@{email_domain}",
+            f"simplelogin-newsletter@{email_domain}",
+            "billing@hetzner.example",
+            "notifications@github.example",
+            "alerts@cloudops.example",
+            "deals@promo-blast.example",
+        ],
+        f"Dashboard ({host_header})",
+    )
+    if not re.search(r'<div class="subheader">Aliases</div>.*?<div class="h1 m-0">10</div>', body, re.S):
+        raise SystemExit(f"Dashboard ({host_header}) missing Aliases stat=10")
+    if not re.search(r'<div class="subheader">Forwarded</div>.*?<div class="h1 m-0">6</div>', body, re.S):
+        raise SystemExit(f"Dashboard ({host_header}) missing Forwarded stat=6")
+    if not re.search(r'<div class="subheader">Replies/Sent</div>.*?<div class="h1 m-0">2</div>', body, re.S):
+        raise SystemExit(f"Dashboard ({host_header}) missing Replies/Sent stat=2")
+    if not re.search(r'<div class="subheader">Blocked</div>.*?<div class="h1 m-0">2</div>', body, re.S):
+        raise SystemExit(f"Dashboard ({host_header}) missing Blocked stat=2")
+
+    checks = [
+        (
+            "/dashboard/?query=payroll",
+            [f"payroll-portal@{email_domain}"],
+            ["billing@acme-studio.lan", f"legacy-forum@{email_domain}"],
+        ),
+        (
+            "/dashboard/?filter=disabled",
+            [f"legacy-forum@{email_domain}"],
+            ["billing@acme-studio.lan"],
+        ),
+        (
+            "/dashboard/?filter=pinned",
+            ["billing@acme-studio.lan", "github@acme-studio.lan"],
+            [f"legacy-forum@{email_domain}", f"payroll-portal@{email_domain}"],
+        ),
+        (
+            f"/dashboard/?filter=mailbox:{work_mb_id}",
+            ["github@acme-studio.lan", "design-ops@acme-studio.lan", "support@acme-studio.lan", "aws-alerts@acme-studio.lan"],
+            ["billing@acme-studio.lan", f"payroll-portal@{email_domain}"],
+        ),
+        (
+            f"/dashboard/?filter=directory:{news_dir_id}",
+            [f"newsletters/weekly-digest@{email_domain}"],
+            ["billing@acme-studio.lan", f"legacy-forum@{email_domain}"],
+        ),
+        (
+            "/dashboard/mailbox",
+            [email, f"work-inbox@{email_domain}", f"billing-inbox@{email_domain}", "Default Mailbox"],
+            [],
+        ),
+        (
+            "/dashboard/custom_domain",
+            ["acme-studio.lan", "Domain ready", "staging-mail.lan", "Verify domain ownership"],
+            [],
+        ),
+        (
+            "/dashboard/directory",
+            ["newsletters", "shopping"],
+            [],
+        ),
+        (
+            "/dashboard/api_key",
+            ["Acme CLI Automation", "Used 14 times", "Firefox Browser Extension", "Never used"],
+            [],
+        ),
+        (
+            f"/dashboard/alias_contact_manager/{billing_alias_id}/",
+            ["invoices@stripe.example", "billing@hetzner.example"],
+            [],
+        ),
+        (
+            f"/dashboard/alias_log/{billing_alias_id}",
+            ["invoices@stripe.example", "billing@hetzner.example"],
+            [],
+        ),
+        (
+            f"/dashboard/alias_log/{news_alias_id}",
+            ["editor@pgweekly.example", "deals@promo-blast.example"],
+            [],
+        ),
+        (
+            "/dashboard/setting",
+            ["Current Plan", "You have lifetime access to the Premium plan."],
+            [],
+        ),
+        (
+            "/dashboard/account_setting",
+            [email],
+            [],
+        ),
+        (
+            "/static/style.css",
+            [],
+            [],
+        ),
+    ]
+    for path, must_have, must_not_have in checks:
+        st, hdrs, page_body, cookies = request(host_header, "GET", path, cookies=cookies)
+        if st != 200:
+            raise SystemExit(f"GET {path} (Host={host_header}) returned {st} (Location={hdrs.get('location')!r})")
+        assert_contains(page_body, must_have, f"GET {path} ({host_header})")
+        assert_not_contains(page_body, must_not_have, f"GET {path} ({host_header})")
+
+hosts_to_check = [f"localhost:{port}", f"host.docker.internal:{port}"]
+origin_netloc = urllib.parse.urlparse(app_url).netloc
+if origin_netloc and origin_netloc not in hosts_to_check:
+    hosts_to_check.append(origin_netloc)
+
+for h in hosts_to_check:
+    verify_login_for_host(h)
+
+print(f"HTTP + login + seeded UI views verified for hosts: {', '.join(hosts_to_check)}")
+PY
+}
+
+cmd_reset() {
+  need_docker
+  log "resetting ${PROJECT_NAME} (removing containers and volumes; image ${IMAGE_NAME} preserved)..."
+  compose down -v --remove-orphans >/dev/null 2>&1 || true
+  log "reset complete"
+}
+
+cmd_stop() {
+  need_docker
+  log "stopping ${PROJECT_NAME} (preserving data volumes)..."
+  compose down --remove-orphans >/dev/null 2>&1 || true
+  log "stopped"
+}
+
+cmd_status() {
+  need_docker
+  log "project: ${PROJECT_NAME}"
+  compose ps 2>/dev/null || log "no compose state"
+  local deployed_origin code
+  deployed_origin="$(compose exec -T web printenv URL 2>/dev/null | tr -d '\r\n' || true)"
+  if [[ -n "${deployed_origin}" ]]; then
+    APP_URL="${deployed_origin}"
+  fi
+  code="$(curl -sS -o /dev/null -w '%{http_code}' "${LOCAL_URL}/health" 2>/dev/null || true)"
+  log "health: HTTP ${code:-000} (${LOCAL_URL}/health)"
+  log "url: ${LOCAL_URL}/ (browser origin ${APP_URL}/)"
+  log "admin: ${SL_ADMIN_EMAIL} / ${SL_ADMIN_PASSWORD}"
+  log "image: ${IMAGE_NAME}"
+}
+
+cmd_logs() {
+  need_docker
+  if [[ $# -gt 0 ]]; then
+    compose logs "$@"
+  else
+    compose logs --tail=100
+  fi
+}
+
+usage() {
+  cat <<EOF
+Usage: ./tester-env <command> [--run-id ID] [--port PORT]
+
+Commands:
+  deploy   Build image from source, start postgres+redis+web, migrate DB, and seed user.
+  seed     Idempotently populate deterministic SimpleLogin domain and admin user.
+  verify   Check DB, Redis, seeded models, HTTP readiness, and form login across origins.
+  reset    Stop and remove containers + volumes for this RUN_ID (image preserved).
+  stop     Stop and remove containers for this RUN_ID (data volumes preserved).
+  status   Show compose status, URL, health, and credentials.
+  logs     Tail container logs (optional service: web|postgres|redis).
+  help     Show this help message.
+
+Environment:
+  IMAGE_TAG                   Docker image tag (default: tester-env-simplelogin:dev)
+  RUN_ID / TESTER_ENV_RUN_ID  Scopes compose project/containers/volumes
+  PORT                        Host port mapped to web:7777 (default: 18680)
+  TESTER_ENV_BROWSER_ORIGIN   Runtime app URL origin (default: http://localhost:PORT)
+EOF
+}
+
+main() {
+  local command="" positional=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --run-id) RUN_ID="${2:-}"; shift 2 ;;
+      --run-id=*) RUN_ID="${1#*=}"; shift ;;
+      --port) PORT="${2:-}"; shift 2 ;;
+      --port=*) PORT="${1#*=}"; shift ;;
+      -h|--help) usage; exit 0 ;;
+      --) shift; positional+=("$@"); break ;;
+      *)
+        if [[ -z "${command}" ]]; then
+          command="$1"
+        else
+          positional+=("$1")
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  refresh_names
+  case "${command}" in
+    deploy) cmd_deploy ;;
+    seed) cmd_seed ;;
+    verify) cmd_verify ;;
+    reset) cmd_reset ;;
+    stop) cmd_stop ;;
+    status) cmd_status ;;
+    logs) cmd_logs "${positional[@]}" ;;
+    help|"") usage ;;
+    *) die "Unknown command: ${command} (try ./tester-env help)" ;;
+  esac
+}
+
+main "$@"

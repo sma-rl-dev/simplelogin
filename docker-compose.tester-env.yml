@@ -1,0 +1,80 @@
+services:
+  postgres:
+    image: postgres:14.5
+    environment:
+      POSTGRES_USER: simplelogin
+      POSTGRES_PASSWORD: simplelogin
+      POSTGRES_DB: simplelogin
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U simplelogin -d simplelogin"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.0.4
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  web:
+    image: ${IMAGE_TAG:-tester-env-simplelogin:dev}
+    build:
+      context: .
+      dockerfile: Dockerfile.tester-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "${PORT:-18680}:7777"
+    volumes:
+      - upload-data:/code/static/upload
+    environment:
+      URL: ${APP_URL:-http://localhost:18680}
+      EMAIL_DOMAIN: ${EMAIL_DOMAIN:-sl.lan}
+      SUPPORT_EMAIL: ${SUPPORT_EMAIL:-support@sl.lan}
+      SUPPORT_NAME: ${SUPPORT_NAME:-SimpleLogin}
+      EMAIL_SERVERS_WITH_PRIORITY: '[(10, "mx.sl.lan.")]'
+      DB_URI: postgresql://simplelogin:simplelogin@postgres:5432/simplelogin
+      MEM_STORE_URI: redis://redis:6379/0
+      FLASK_SECRET: ${FLASK_SECRET:-tester_env_simplelogin_flask_secret_0000000000000000000000000000}
+      DKIM_PRIVATE_KEY_PATH: local_data/dkim.key
+      OPENID_PRIVATE_KEY_PATH: local_data/jwtRS256.key
+      OPENID_PUBLIC_KEY_PATH: local_data/jwtRS256.key.pub
+      WORDS_FILE_PATH: local_data/words.txt
+      LOCAL_FILE_UPLOAD: "1"
+      NOT_SEND_EMAIL: "1"
+      DISABLE_ONBOARDING: "1"
+      DISABLE_REGISTRATION: "1"
+      DISABLE_RATE_LIMIT: "1"
+      METRICS_BACKENDS: noop
+      NAMESERVERS: "127.0.0.1"
+      ALLOWED_REDIRECT_DOMAINS: ${ALLOWED_REDIRECT_DOMAINS:-["localhost","127.0.0.1","host.docker.internal","172.17.0.1","172.16.0.1"]}
+      GNUPGHOME: /tmp/sl-gnupg
+      PROMETHEUS_MULTIPROC_DIR: ""
+    command:
+      - sh
+      - -c
+      - mkdir -p /tmp/sl-gnupg && chmod 700 /tmp/sl-gnupg && exec gunicorn wsgi:app -b 0.0.0.0:7777 -w 2 --timeout 15
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:7777/health"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+    labels:
+      tester-env.project: ${TESTER_ENV_PROJECT:-tester-env}
+      tester-env.app: ${TESTER_ENV_APP:-simplelogin}
+      tester-env.scenario: ${TESTER_ENV_SCENARIO:-manual}
+
+volumes:
+  postgres-data:
+  upload-data:

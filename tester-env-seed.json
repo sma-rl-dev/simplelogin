@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "app": "simplelogin",
+  "seed_profile": "acme-studio",
+  "source": "SimpleLogin tag v4.85.1 (843e20636b7821bf48fae5870752972b000a3c1a)",
+  "seed_command": "./tester-env seed",
+  "verify_command": "./tester-env verify",
+  "reset_command": "./tester-env reset && ./tester-env deploy",
+  "seed_implementation": [
+    "tester-env-seed.py (executed idempotently via ./tester-env seed inside web container)"
+  ],
+  "credentials": {
+    "admin": {
+      "email": "admin@sl.lan",
+      "password": "Password123!",
+      "name": "Admin User",
+      "notes": "activated=True, is_admin=True, lifetime=True, intro_shown=True, trial_end=None"
+    }
+  },
+  "unique_search_phrase": "payroll",
+  "notes": [
+    "tester-env-seed.py flushes Redis and runs TRUNCATE TABLE ... RESTART IDENTITY CASCADE on all public tables except alembic_version before re-populating, so re-running ./tester-env seed on a seeded or dirty DB is idempotent and yields identical primary keys and fingerprint.",
+    "User.create auto-creates a simplelogin-newsletter.<random> alias; tester-env-seed.py immediately normalizes it to simplelogin-newsletter@sl.lan with fixed note and created_at so zero random suffixes remain.",
+    "All User, Mailbox, CustomDomain, Directory, Alias, Contact, EmailLog, and ApiKey timestamps are frozen UTC constants anchored from 2026-12-01T08:00:00+00:00.",
+    "Custom domain acme-studio.lan has verified=True and ownership_verified=True in DB so no live DNS lookups are needed; no external URLs, real SMTP, or HIBP network calls are used."
+  ],
+  "requirements": {
+    "login-works": {
+      "status": "present",
+      "evidence": "Verified admin user admin@sl.lan / Password123! (activated=True, is_admin=True, lifetime=True, intro_shown=True) logs in via /auth/login CSRF form to /dashboard/ across localhost:18680 and host.docker.internal:18680."
+    },
+    "multiple-mailboxes": {
+      "status": "present",
+      "evidence": "3 verified mailboxes on /dashboard/mailbox: admin@sl.lan (default, 4 primary aliases + 1 shared), work-inbox@sl.lan (4 aliases), billing-inbox@sl.lan (2 aliases)."
+    },
+    "custom-domains": {
+      "status": "present",
+      "evidence": "2 custom domains on /dashboard/custom_domain: acme-studio.lan (verified=True, ownership_verified=True, catch_all=True, random_prefix_generation=True, name='Acme Studio', Domain ready badge, 5 aliases) and staging-mail.lan (unverified edge case, 0 aliases)."
+    },
+    "directories": {
+      "status": "present",
+      "evidence": "2 enabled directories on /dashboard/directory: newsletters (mailboxes admin@sl.lan and work-inbox@sl.lan; 1 alias newsletters/weekly-digest@sl.lan) and shopping (mailbox admin@sl.lan; 0 aliases empty-directory edge case)."
+    },
+    "populated-alias-list": {
+      "status": "present",
+      "evidence": "10 deterministic aliases across @sl.lan (5) and @acme-studio.lan (5): 9 enabled, 1 disabled (legacy-forum@sl.lan), 2 pinned (billing@acme-studio.lan, github@acme-studio.lan), distinct fixed created_at timestamps (2026-12-01 to 2026-12-09 UTC), and realistic display names/notes."
+    },
+    "unique-searchable-alias": {
+      "status": "present",
+      "evidence": "Dashboard search query='payroll' matches only payroll-portal@sl.lan; filter=disabled matches only legacy-forum@sl.lan; filter=pinned matches billing@acme-studio.lan and github@acme-studio.lan."
+    },
+    "contacts-and-email-activity": {
+      "status": "present",
+      "evidence": "6 Contact records and 10 EmailLog records (6 forwarded, 2 replied/sent, 2 blocked) with alias.last_email_log_id populated. Dashboard stats show Aliases=10, Forwarded=6, Replies/Sent=2, Blocked=2; billing@acme-studio.lan has 2 contacts (invoices@stripe.example, billing@hetzner.example); newsletters/weekly-digest@sl.lan has 1 active contact (editor@pgweekly.example) and 1 blocked contact (deals@promo-blast.example, block_forward=True)."
+    },
+    "api-keys": {
+      "status": "present",
+      "evidence": "2 deterministic API keys on /dashboard/api_key: 'Acme CLI Automation' (times=14, last_used=2026-12-15T09:30:00+00:00) and 'Firefox Browser Extension' (times=0, Never used)."
+    },
+    "empty-and-edge-cases": {
+      "status": "present",
+      "evidence": "Disabled alias (legacy-forum@sl.lan, 0 contacts), enabled alias with 0 contacts (support@acme-studio.lan), unverified custom domain with 0 aliases (staging-mail.lan), empty directory (shopping, 0 aliases), and blocked contact (deals@promo-blast.example)."
+    },
+    "determinism": {
+      "status": "present",
+      "evidence": "Zero random suffixes, UUIDs, or wall-clock timestamps on seeded entities; identical SEED FINGERPRINT (58e897257172637a7ac4765778fc0ffa33c84b74ceece76a823bc3b400f085ed) and VERIFY FINGERPRINT (aa847dccda3a2697e831c01f1777bfe50df76c74cbc6c7cc4f3ddec0742aa1fe) across consecutive seeds and reset+deploy+seed cycles."
+    }
+  },
+  "facts": {
+    "seed_fingerprint": "58e897257172637a7ac4765778fc0ffa33c84b74ceece76a823bc3b400f085ed",
+    "verify_fingerprint": "aa847dccda3a2697e831c01f1777bfe50df76c74cbc6c7cc4f3ddec0742aa1fe",
+    "dashboard_stats": {
+      "nb_alias": 10,
+      "nb_forward": 6,
+      "nb_reply": 2,
+      "nb_block": 2
+    },
+    "mailboxes": [
+      "admin@sl.lan",
+      "billing-inbox@sl.lan",
+      "work-inbox@sl.lan"
+    ],
+    "custom_domains": [
+      "acme-studio.lan",
+      "staging-mail.lan"
+    ],
+    "directories": [
+      "newsletters",
+      "shopping"
+    ],
+    "aliases": [
+      "aws-alerts@acme-studio.lan",
+      "billing@acme-studio.lan",
+      "cloud-storage@sl.lan",
+      "design-ops@acme-studio.lan",
+      "github@acme-studio.lan",
+      "legacy-forum@sl.lan",
+      "newsletters/weekly-digest@sl.lan",
+      "payroll-portal@sl.lan",
+      "simplelogin-newsletter@sl.lan",
+      "support@acme-studio.lan"
+    ],
+    "disabled_aliases": [
+      "legacy-forum@sl.lan"
+    ],
+    "pinned_aliases": [
+      "billing@acme-studio.lan",
+      "github@acme-studio.lan"
+    ],
+    "contacts": [
+      "alerts@cloudops.example",
+      "billing@hetzner.example",
+      "deals@promo-blast.example",
+      "editor@pgweekly.example",
+      "invoices@stripe.example",
+      "notifications@github.example"
+    ],
+    "api_keys": [
+      "Acme CLI Automation",
+      "Firefox Browser Extension"
+    ]
+  }
+}
